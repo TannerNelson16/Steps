@@ -1,29 +1,8 @@
 import 'package:flutter/services.dart';
 
-class StepEntry {
-  const StepEntry({
-    required this.id,
-    required this.steps,
-    required this.startTime,
-    required this.endTime,
-  });
+import 'sample_chunker.dart';
 
-  final String id;
-  final int steps;
-  final DateTime startTime;
-  final DateTime endTime;
-
-  factory StepEntry.fromMap(Map<Object?, Object?> map) {
-    final startMillis = (map['startMillis'] as num?)?.toInt() ?? 0;
-    final endMillis = (map['endMillis'] as num?)?.toInt() ?? 0;
-    return StepEntry(
-      id: map['id']?.toString() ?? '',
-      steps: (map['steps'] as num?)?.toInt() ?? 0,
-      startTime: DateTime.fromMillisecondsSinceEpoch(startMillis),
-      endTime: DateTime.fromMillisecondsSinceEpoch(endMillis),
-    );
-  }
-}
+export 'sample_chunker.dart';
 
 class HealthKitException implements Exception {
   const HealthKitException({required this.code, required this.message});
@@ -40,17 +19,21 @@ abstract class HealthKitGateway {
 
   Future<bool> requestAuthorization();
 
-  Future<int> getTodaySteps();
+  Future<DailyHealthTotals> getTodayTotals();
 
-  Future<String> addSteps({
-    required int steps,
-    required DateTime startTime,
-    required DateTime endTime,
+  Future<List<String>> addSamples({
+    required HealthMetricType metric,
+    required List<HealthSampleChunk> chunks,
+    required bool wasUserEntered,
+    required bool attachDevice,
   });
 
-  Future<List<StepEntry>> getRecentAppEntries({int limit = 10});
+  Future<List<HealthEntry>> getRecentAppEntries({int limit = 15});
 
-  Future<bool> deleteEntry(String sampleId);
+  Future<bool> deleteEntries({
+    required HealthMetricType metric,
+    required List<String> sampleIds,
+  });
 }
 
 class MethodChannelHealthKitGateway implements HealthKitGateway {
@@ -96,58 +79,80 @@ class MethodChannelHealthKitGateway implements HealthKitGateway {
   }
 
   @override
-  Future<int> getTodaySteps() {
+  Future<DailyHealthTotals> getTodayTotals() {
     return _invoke(() async {
-      final result = await _channel.invokeMethod<int>('getTodaySteps');
-      return result ?? 0;
+      final response =
+          await _channel.invokeMapMethod<Object?, Object?>('getTodayTotals');
+      if (response == null) {
+        return const DailyHealthTotals();
+      }
+      return DailyHealthTotals(
+        steps: ((response['steps'] as num?)?.toDouble() ?? 0.0).round(),
+        activeEnergyKcal:
+            (response['activeEnergy'] as num?)?.toDouble() ?? 0.0,
+        distanceMeters: (response['distance'] as num?)?.toDouble() ?? 0.0,
+      );
     });
   }
 
   @override
-  Future<String> addSteps({
-    required int steps,
-    required DateTime startTime,
-    required DateTime endTime,
+  Future<List<String>> addSamples({
+    required HealthMetricType metric,
+    required List<HealthSampleChunk> chunks,
+    required bool wasUserEntered,
+    required bool attachDevice,
   }) {
     return _invoke(() async {
       final response =
-          await _channel.invokeMapMethod<Object?, Object?>('addSteps', {
-        'steps': steps,
-        'startMillis': startTime.millisecondsSinceEpoch,
-        'endMillis': endTime.millisecondsSinceEpoch,
+          await _channel.invokeMapMethod<Object?, Object?>('addSamples', {
+        'metric': metric.wireKey,
+        'wasUserEntered': wasUserEntered,
+        'attachDevice': attachDevice,
+        'chunks': chunks.map((chunk) => chunk.toMap()).toList(growable: false),
       });
       final saved = response?['saved'] == true;
       if (!saved) {
         throw const HealthKitException(
           code: 'SAVE_FAILED',
-          message: 'Apple Health did not confirm saving the step entry.',
+          message: 'Apple Health did not confirm saving the samples.',
         );
       }
-      return response?['sampleId']?.toString() ?? '';
+      final rawIds = response?['sampleIds'];
+      if (rawIds is List) {
+        return rawIds.map((id) => id.toString()).toList(growable: false);
+      }
+      return const [];
     });
   }
 
   @override
-  Future<List<StepEntry>> getRecentAppEntries({int limit = 10}) {
+  Future<List<HealthEntry>> getRecentAppEntries({int limit = 15}) {
     return _invoke(() async {
       final response = await _channel.invokeListMethod<Object?>(
         'getRecentAppEntries',
         {'limit': limit},
       );
       if (response == null) return const [];
-      return response
+      final rawSamples = response
           .whereType<Map<Object?, Object?>>()
-          .map(StepEntry.fromMap)
+          .map(RawHealthSample.fromMap)
           .toList(growable: false);
+      return groupRawSamples(rawSamples, limit: limit);
     });
   }
 
   @override
-  Future<bool> deleteEntry(String sampleId) {
+  Future<bool> deleteEntries({
+    required HealthMetricType metric,
+    required List<String> sampleIds,
+  }) {
     return _invoke(() async {
       final result = await _channel.invokeMethod<bool>(
-        'deleteEntry',
-        {'sampleId': sampleId},
+        'deleteEntries',
+        {
+          'metric': metric.wireKey,
+          'sampleIds': sampleIds,
+        },
       );
       return result ?? false;
     });

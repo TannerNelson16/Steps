@@ -19,12 +19,55 @@ import UIKit
   }
 }
 
+private enum MetricDescriptor: String, CaseIterable {
+  case steps
+  case activeEnergy
+  case distance
+
+  var identifier: HKQuantityTypeIdentifier {
+    switch self {
+    case .steps:
+      return .stepCount
+    case .activeEnergy:
+      return .activeEnergyBurned
+    case .distance:
+      return .distanceWalkingRunning
+    }
+  }
+
+  var unit: HKUnit {
+    switch self {
+    case .steps:
+      return .count()
+    case .activeEnergy:
+      return .kilocalorie()
+    case .distance:
+      return .meter()
+    }
+  }
+
+  var displayName: String {
+    switch self {
+    case .steps:
+      return "Steps"
+    case .activeEnergy:
+      return "Active Energy"
+    case .distance:
+      return "Walking & Running Distance"
+    }
+  }
+
+  var quantityType: HKQuantityType? {
+    HKObjectType.quantityType(forIdentifier: identifier)
+  }
+}
+
 final class HealthKitStepPlugin: NSObject, FlutterPlugin {
   private static let channelName = "net.intellidwell.step_logger/healthkit"
   private let healthStore = HKHealthStore()
 
-  private var stepType: HKQuantityType? {
-    HKObjectType.quantityType(forIdentifier: .stepCount)
+  private var allQuantityTypes: [HKQuantityType] {
+    MetricDescriptor.allCases.compactMap { $0.quantityType }
   }
 
   static func register(with registrar: FlutterPluginRegistrar) {
@@ -39,14 +82,14 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
       result(HKHealthStore.isHealthDataAvailable())
     case "requestAuthorization":
       requestAuthorization(result: result)
-    case "getTodaySteps":
-      getTodaySteps(result: result)
-    case "addSteps":
-      addSteps(arguments: call.arguments, result: result)
+    case "getTodayTotals":
+      getTodayTotals(result: result)
+    case "addSamples":
+      addSamples(arguments: call.arguments, result: result)
     case "getRecentAppEntries":
       getRecentAppEntries(arguments: call.arguments, result: result)
-    case "deleteEntry":
-      deleteEntry(arguments: call.arguments, result: result)
+    case "deleteEntries":
+      deleteEntries(arguments: call.arguments, result: result)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -59,7 +102,7 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
   }
 
   private func requestAuthorization(result: @escaping FlutterResult) {
-    guard HKHealthStore.isHealthDataAvailable(), let stepType = stepType else {
+    guard HKHealthStore.isHealthDataAvailable(), !allQuantityTypes.isEmpty else {
       reply(
         result,
         FlutterError(
@@ -71,7 +114,8 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
       return
     }
 
-    healthStore.requestAuthorization(toShare: [stepType], read: [stepType]) { [weak self] success, error in
+    let typeSet = Set(allQuantityTypes)
+    healthStore.requestAuthorization(toShare: typeSet, read: typeSet) { [weak self] success, error in
       guard let self = self else { return }
       if let error = error {
         self.reply(
@@ -88,8 +132,8 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
     }
   }
 
-  private func getTodaySteps(result: @escaping FlutterResult) {
-    guard HKHealthStore.isHealthDataAvailable(), let stepType = stepType else {
+  private func getTodayTotals(result: @escaping FlutterResult) {
+    guard HKHealthStore.isHealthDataAvailable() else {
       reply(
         result,
         FlutterError(
@@ -105,15 +149,50 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
     let startOfDay = Calendar.current.startOfDay(for: now)
     let predicate = HKQuery.predicateForSamples(withStart: startOfDay, end: now, options: .strictStartDate)
 
-    let query = HKStatisticsQuery(
-      quantityType: stepType,
-      quantitySamplePredicate: predicate,
-      options: .cumulativeSum
-    ) { [weak self] _, statistics, error in
-      guard let self = self else { return }
-      if let error = error {
-        self.reply(
-          result,
+    let group = DispatchGroup()
+    let stateQueue = DispatchQueue(label: "net.intellidwell.step_logger.totals")
+    var totals: [String: Double] = [
+      MetricDescriptor.steps.rawValue: 0.0,
+      MetricDescriptor.activeEnergy.rawValue: 0.0,
+      MetricDescriptor.distance.rawValue: 0.0,
+    ]
+    var firstError: Error?
+    var errorCount = 0
+
+    for descriptor in MetricDescriptor.allCases {
+      guard let quantityType = descriptor.quantityType else {
+        stateQueue.sync {
+          errorCount += 1
+        }
+        continue
+      }
+
+      group.enter()
+      let query = HKStatisticsQuery(
+        quantityType: quantityType,
+        quantitySamplePredicate: predicate,
+        options: .cumulativeSum
+      ) { _, statistics, error in
+        defer { group.leave() }
+        stateQueue.sync {
+          if let error = error {
+            errorCount += 1
+            if firstError == nil {
+              firstError = error
+            }
+            return
+          }
+          let total = statistics?.sumQuantity()?.doubleValue(for: descriptor.unit) ?? 0.0
+          totals[descriptor.rawValue] = total
+        }
+      }
+
+      healthStore.execute(query)
+    }
+
+    group.notify(queue: .main) {
+      if errorCount == MetricDescriptor.allCases.count, let error = firstError {
+        result(
           FlutterError(
             code: "QUERY_ERROR",
             message: error.localizedDescription,
@@ -122,15 +201,12 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
         )
         return
       }
-      let total = statistics?.sumQuantity()?.doubleValue(for: .count()) ?? 0
-      self.reply(result, Int(total.rounded()))
+      result(totals)
     }
-
-    healthStore.execute(query)
   }
 
-  private func addSteps(arguments: Any?, result: @escaping FlutterResult) {
-    guard HKHealthStore.isHealthDataAvailable(), let stepType = stepType else {
+  private func addSamples(arguments: Any?, result: @escaping FlutterResult) {
+    guard HKHealthStore.isHealthDataAvailable() else {
       reply(
         result,
         FlutterError(
@@ -144,59 +220,89 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
 
     guard
       let args = arguments as? [String: Any],
-      let stepsNumber = args["steps"] as? NSNumber,
-      let startMillisNumber = args["startMillis"] as? NSNumber,
-      let endMillisNumber = args["endMillis"] as? NSNumber
+      let metricKey = args["metric"] as? String,
+      let descriptor = MetricDescriptor(rawValue: metricKey),
+      let quantityType = descriptor.quantityType,
+      let rawChunks = args["chunks"] as? [[String: Any]],
+      !rawChunks.isEmpty
     else {
       reply(
         result,
         FlutterError(
           code: "INVALID_ARGS",
-          message: "Expected steps, startMillis, and endMillis.",
+          message: "Expected valid metric and non-empty chunks array.",
           details: nil
         )
       )
       return
     }
 
-    let steps = stepsNumber.intValue
-    let startDate = Date(timeIntervalSince1970: startMillisNumber.doubleValue / 1000.0)
-    let endDate = Date(timeIntervalSince1970: endMillisNumber.doubleValue / 1000.0)
-
-    guard steps > 0, startDate < endDate else {
-      reply(
-        result,
-        FlutterError(
-          code: "INVALID_ARGS",
-          message: "Steps must be greater than 0 and start time must be before end time.",
-          details: nil
-        )
-      )
-      return
-    }
-
-    guard healthStore.authorizationStatus(for: stepType) == .sharingAuthorized else {
+    guard healthStore.authorizationStatus(for: quantityType) == .sharingAuthorized else {
       reply(
         result,
         FlutterError(
           code: "NOT_AUTHORIZED",
-          message: "Write access to Steps is disabled. Enable it in Settings > Health > Data Access & Devices > Step Logger.",
+          message: "Write access to \(descriptor.displayName) is disabled. Enable it in Settings > Health > Data Access & Devices > Step Logger.",
           details: nil
         )
       )
       return
     }
 
-    let quantity = HKQuantity(unit: .count(), doubleValue: Double(steps))
-    let sample = HKQuantitySample(
-      type: stepType,
-      quantity: quantity,
-      start: startDate,
-      end: endDate,
-      metadata: [HKMetadataKeyWasUserEntered: true]
-    )
+    let wasUserEntered = (args["wasUserEntered"] as? Bool) ?? false
+    let attachDevice = (args["attachDevice"] as? Bool) ?? !wasUserEntered
+    let device: HKDevice? = attachDevice ? HKDevice.local() : nil
+    let metadata: [String: Any]? = wasUserEntered ? [HKMetadataKeyWasUserEntered: true] : nil
 
-    healthStore.save(sample) { [weak self] success, error in
+    var samples: [HKQuantitySample] = []
+    samples.reserveCapacity(rawChunks.count)
+
+    for chunk in rawChunks {
+      guard
+        let valueNumber = chunk["value"] as? NSNumber,
+        let startMillisNumber = chunk["startMillis"] as? NSNumber,
+        let endMillisNumber = chunk["endMillis"] as? NSNumber
+      else {
+        reply(
+          result,
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "Each chunk must include value, startMillis, and endMillis.",
+            details: nil
+          )
+        )
+        return
+      }
+
+      let value = valueNumber.doubleValue
+      let startDate = Date(timeIntervalSince1970: startMillisNumber.doubleValue / 1000.0)
+      let endDate = Date(timeIntervalSince1970: endMillisNumber.doubleValue / 1000.0)
+
+      guard value.isFinite, value > 0, startDate < endDate else {
+        reply(
+          result,
+          FlutterError(
+            code: "INVALID_ARGS",
+            message: "Chunk values must be greater than 0 and start time must be before end time.",
+            details: nil
+          )
+        )
+        return
+      }
+
+      let quantity = HKQuantity(unit: descriptor.unit, doubleValue: value)
+      let sample = HKQuantitySample(
+        type: quantityType,
+        quantity: quantity,
+        start: startDate,
+        end: endDate,
+        device: device,
+        metadata: metadata
+      )
+      samples.append(sample)
+    }
+
+    healthStore.save(samples) { [weak self] success, error in
       guard let self = self else { return }
       if let error = error {
         self.reply(
@@ -209,12 +315,18 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
         )
         return
       }
-      self.reply(result, ["saved": success, "sampleId": sample.uuid.uuidString])
+      self.reply(
+        result,
+        [
+          "saved": success,
+          "sampleIds": samples.map { $0.uuid.uuidString },
+        ]
+      )
     }
   }
 
   private func getRecentAppEntries(arguments: Any?, result: @escaping FlutterResult) {
-    guard HKHealthStore.isHealthDataAvailable(), let stepType = stepType else {
+    guard HKHealthStore.isHealthDataAvailable() else {
       reply(
         result,
         FlutterError(
@@ -230,22 +342,65 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
     if let args = arguments as? [String: Any], let limitNumber = args["limit"] as? NSNumber {
       limit = max(1, limitNumber.intValue)
     } else {
-      limit = 10
+      limit = 15
     }
+    let queryLimit = max(limit * 15, 100)
 
     let predicate = HKQuery.predicateForObjects(from: HKSource.default())
     let sortDescriptor = NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)
 
-    let query = HKSampleQuery(
-      sampleType: stepType,
-      predicate: predicate,
-      limit: limit,
-      sortDescriptors: [sortDescriptor]
-    ) { [weak self] _, samples, error in
-      guard let self = self else { return }
-      if let error = error {
-        self.reply(
-          result,
+    let group = DispatchGroup()
+    let stateQueue = DispatchQueue(label: "net.intellidwell.step_logger.entries")
+    var collectedEntries: [[String: Any]] = []
+    var firstError: Error?
+    var errorCount = 0
+
+    for descriptor in MetricDescriptor.allCases {
+      guard let quantityType = descriptor.quantityType else {
+        stateQueue.sync {
+          errorCount += 1
+        }
+        continue
+      }
+
+      group.enter()
+      let query = HKSampleQuery(
+        sampleType: quantityType,
+        predicate: predicate,
+        limit: queryLimit,
+        sortDescriptors: [sortDescriptor]
+      ) { _, samples, error in
+        defer { group.leave() }
+        stateQueue.sync {
+          if let error = error {
+            errorCount += 1
+            if firstError == nil {
+              firstError = error
+            }
+            return
+          }
+
+          let mapped: [[String: Any]] = (samples as? [HKQuantitySample] ?? []).map { sample in
+            [
+              "id": sample.uuid.uuidString,
+              "metric": descriptor.rawValue,
+              "value": sample.quantity.doubleValue(for: descriptor.unit),
+              "startMillis": Int64((sample.startDate.timeIntervalSince1970 * 1000.0).rounded()),
+              "endMillis": Int64((sample.endDate.timeIntervalSince1970 * 1000.0).rounded()),
+              "wasUserEntered": (sample.metadata?[HKMetadataKeyWasUserEntered] as? Bool) == true,
+              "hasDevice": sample.device != nil,
+            ]
+          }
+          collectedEntries.append(contentsOf: mapped)
+        }
+      }
+
+      healthStore.execute(query)
+    }
+
+    group.notify(queue: .main) {
+      if errorCount == MetricDescriptor.allCases.count, let error = firstError {
+        result(
           FlutterError(
             code: "QUERY_ERROR",
             message: error.localizedDescription,
@@ -255,22 +410,17 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
         return
       }
 
-      let entries: [[String: Any]] = (samples as? [HKQuantitySample] ?? []).map { sample in
-        [
-          "id": sample.uuid.uuidString,
-          "steps": Int(sample.quantity.doubleValue(for: .count()).rounded()),
-          "startMillis": Int64((sample.startDate.timeIntervalSince1970 * 1000.0).rounded()),
-          "endMillis": Int64((sample.endDate.timeIntervalSince1970 * 1000.0).rounded()),
-        ]
+      collectedEntries.sort { lhs, rhs in
+        let lEnd = (lhs["endMillis"] as? Int64) ?? 0
+        let rEnd = (rhs["endMillis"] as? Int64) ?? 0
+        return lEnd > rEnd
       }
-      self.reply(result, entries)
+      result(collectedEntries)
     }
-
-    healthStore.execute(query)
   }
 
-  private func deleteEntry(arguments: Any?, result: @escaping FlutterResult) {
-    guard HKHealthStore.isHealthDataAvailable(), let stepType = stepType else {
+  private func deleteEntries(arguments: Any?, result: @escaping FlutterResult) {
+    guard HKHealthStore.isHealthDataAvailable() else {
       reply(
         result,
         FlutterError(
@@ -284,25 +434,40 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
 
     guard
       let args = arguments as? [String: Any],
-      let sampleId = args["sampleId"] as? String,
-      let uuid = UUID(uuidString: sampleId)
+      let metricKey = args["metric"] as? String,
+      let descriptor = MetricDescriptor(rawValue: metricKey),
+      let quantityType = descriptor.quantityType,
+      let rawIds = args["sampleIds"] as? [String]
     else {
       reply(
         result,
         FlutterError(
           code: "INVALID_ARGS",
-          message: "Expected a valid sampleId UUID string.",
+          message: "Expected valid metric and sampleIds string array.",
           details: nil
         )
       )
       return
     }
 
-    let predicate = HKQuery.predicateForObject(with: uuid)
+    let uuids = rawIds.compactMap { UUID(uuidString: $0) }
+    guard !uuids.isEmpty else {
+      reply(
+        result,
+        FlutterError(
+          code: "INVALID_ARGS",
+          message: "Expected at least one valid UUID string in sampleIds.",
+          details: nil
+        )
+      )
+      return
+    }
+
+    let predicate = HKQuery.predicateForObjects(with: Set(uuids))
     let query = HKSampleQuery(
-      sampleType: stepType,
+      sampleType: quantityType,
       predicate: predicate,
-      limit: 1,
+      limit: HKObjectQueryNoLimit,
       sortDescriptors: nil
     ) { [weak self] _, samples, error in
       guard let self = self else { return }
@@ -318,12 +483,12 @@ final class HealthKitStepPlugin: NSObject, FlutterPlugin {
         return
       }
 
-      guard let sample = samples?.first else {
+      guard let samples = samples, !samples.isEmpty else {
         self.reply(result, false)
         return
       }
 
-      self.healthStore.delete(sample) { success, deleteError in
+      self.healthStore.delete(samples) { success, deleteError in
         if let deleteError = deleteError {
           self.reply(
             result,

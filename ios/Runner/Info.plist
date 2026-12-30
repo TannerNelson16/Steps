@@ -27,9 +27,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSHealthShareUsageDescription</key>
-	<string>Step Logger reads your daily step total from Apple Health so you can see your progress toward your goal.</string>
+	<string>Step Logger reads your daily steps, active energy burned, and walking/running distance from Apple Health so you can track totals while testing.</string>
 	<key>NSHealthUpdateUsageDescription</key>
-	<string>Step Logger saves your manually entered step counts to Apple Health.</string>
+	<string>Step Logger writes test steps, active energy burned, and walking/running distance samples to Apple Health.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

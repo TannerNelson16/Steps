@@ -19,17 +19,24 @@ class StepLoggerHome extends StatefulWidget {
 
 class _StepLoggerHomeState extends State<StepLoggerHome> {
   static const List<int> _quickStepOptions = [1000, 2500, 5000, 10000];
+  static const List<double> _quickCalorieOptions = [100, 250, 400, 600];
+  static const List<double> _quickMileOptions = [0.5, 1.0, 2.0, 3.1];
+  static const List<double> _quickKilometerOptions = [1.0, 2.0, 5.0, 10.0];
   static const List<int> _durationMinutesOptions = [15, 30, 60, 90];
 
   final _formKey = GlobalKey<FormState>();
-  final _stepsController = TextEditingController();
+  final _amountController = TextEditingController();
 
   bool _isLoading = true;
   bool _isSaving = false;
   bool _isAvailable = false;
   bool _isAuthorized = false;
-  int _todaySteps = 0;
-  List<StepEntry> _recentEntries = const [];
+  HealthMetricType _selectedMetric = HealthMetricType.steps;
+  bool _useKilometers = false;
+  bool _splitIntoChunks = true;
+  bool _flagAsUserEntered = false;
+  DailyHealthTotals _todayTotals = const DailyHealthTotals();
+  List<HealthEntry> _recentEntries = const [];
   String? _statusMessage;
 
   late DateTime _selectedDate;
@@ -47,8 +54,31 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
 
   @override
   void dispose() {
-    _stepsController.dispose();
+    _amountController.dispose();
     super.dispose();
+  }
+
+  double _dailyGoalCanonical(HealthMetricType metric) {
+    if (metric == HealthMetricType.steps) {
+      return widget.dailyGoal.toDouble();
+    }
+    return metric.defaultDailyGoalCanonical;
+  }
+
+  double _distanceUnitFactor() =>
+      _useKilometers ? metersPerKilometer : metersPerMile;
+
+  String _distanceUnitLabel() => _useKilometers ? 'km' : 'mi';
+
+  IconData _metricIcon(HealthMetricType metric) {
+    switch (metric) {
+      case HealthMetricType.steps:
+        return Icons.directions_walk;
+      case HealthMetricType.activeEnergy:
+        return Icons.local_fire_department;
+      case HealthMetricType.distance:
+        return Icons.route;
+    }
   }
 
   Future<void> _initializeHealthKit() async {
@@ -80,7 +110,7 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
         setState(() {
           _isLoading = false;
           _statusMessage =
-              'Connect Apple Health to view today\'s total and save step entries.';
+              'Connect Apple Health to view today\'s totals and save test data.';
         });
       }
     } on HealthKitException catch (error) {
@@ -102,13 +132,13 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
 
     try {
       final results = await Future.wait<Object>([
-        widget.gateway.getTodaySteps(),
+        widget.gateway.getTodayTotals(),
         widget.gateway.getRecentAppEntries(),
       ]);
       if (!mounted) return;
       setState(() {
-        _todaySteps = results[0] as int;
-        _recentEntries = results[1] as List<StepEntry>;
+        _todayTotals = results[0] as DailyHealthTotals;
+        _recentEntries = results[1] as List<HealthEntry>;
         _isAuthorized = true;
         _isLoading = false;
       });
@@ -148,7 +178,7 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
           _isAuthorized = false;
           _isLoading = false;
           _statusMessage =
-              'Permission was not granted. Enable Steps in Settings > Health > Data Access & Devices > Step Logger.';
+              'Permission was not granted. Enable Steps, Active Energy, and Distance in Settings > Health > Data Access & Devices > Step Logger.';
         });
       }
     } on HealthKitException catch (error) {
@@ -161,11 +191,53 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     }
   }
 
-  void _setStepInput(int steps) {
-    _stepsController.text = steps.toString();
-    _stepsController.selection = TextSelection.fromPosition(
-      TextPosition(offset: _stepsController.text.length),
+  void _selectMetric(HealthMetricType metric) {
+    if (metric == _selectedMetric) return;
+    setState(() {
+      _selectedMetric = metric;
+      _amountController.clear();
+    });
+    _formKey.currentState?.reset();
+  }
+
+  void _setDistanceUnit(bool useKilometers) {
+    if (_useKilometers == useKilometers) return;
+    final currentText = _amountController.text.trim();
+    final parsed = double.tryParse(currentText);
+    setState(() {
+      if (parsed != null && parsed > 0) {
+        final meters = parsed * _distanceUnitFactor();
+        _useKilometers = useKilometers;
+        final converted = meters / _distanceUnitFactor();
+        _setAmountText(_trimTrailingZeros(converted.toStringAsFixed(2)));
+      } else {
+        _useKilometers = useKilometers;
+      }
+    });
+  }
+
+  void _setAmountText(String text) {
+    _amountController.text = text;
+    _amountController.selection = TextSelection.fromPosition(
+      TextPosition(offset: _amountController.text.length),
     );
+  }
+
+  void _fillRemaining(double remainingCanonical) {
+    switch (_selectedMetric) {
+      case HealthMetricType.steps:
+        _setAmountText(remainingCanonical.round().toString());
+        break;
+      case HealthMetricType.activeEnergy:
+        _setAmountText(
+          _trimTrailingZeros(remainingCanonical.toStringAsFixed(1)),
+        );
+        break;
+      case HealthMetricType.distance:
+        final display = remainingCanonical / _distanceUnitFactor();
+        _setAmountText(_trimTrailingZeros(display.toStringAsFixed(2)));
+        break;
+    }
   }
 
   Future<void> _pickDate() async {
@@ -202,27 +274,52 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     );
   }
 
-  Future<void> _saveSteps() async {
+  double _toCanonicalValue(double input) {
+    switch (_selectedMetric) {
+      case HealthMetricType.steps:
+        return input.roundToDouble();
+      case HealthMetricType.activeEnergy:
+        return input;
+      case HealthMetricType.distance:
+        return input * _distanceUnitFactor();
+    }
+  }
+
+  Future<void> _saveEntry() async {
     if (!(_formKey.currentState?.validate() ?? false)) {
       return;
     }
 
-    final steps = int.parse(_stepsController.text.trim());
+    final rawInput = double.parse(_amountController.text.trim());
+    final canonicalValue = _toCanonicalValue(rawInput);
     final endTime = _buildEndDateTime();
     final startTime =
         endTime.subtract(Duration(minutes: _selectedDurationMinutes));
+    final chunks = generateSampleChunks(
+      metric: _selectedMetric,
+      totalValue: canonicalValue,
+      startTime: startTime,
+      endTime: endTime,
+      splitIntoChunks: _splitIntoChunks,
+    );
+    final wasUserEntered = _flagAsUserEntered;
+    final attachDevice = !_flagAsUserEntered;
 
     setState(() => _isSaving = true);
     try {
-      await widget.gateway.addSteps(
-        steps: steps,
-        startTime: startTime,
-        endTime: endTime,
+      await widget.gateway.addSamples(
+        metric: _selectedMetric,
+        chunks: chunks,
+        wasUserEntered: wasUserEntered,
+        attachDevice: attachDevice,
       );
       if (!mounted) return;
-      _stepsController.clear();
+      _amountController.clear();
+      final modeLabel = wasUserEntered ? 'manual mode' : 'device mode';
+      final chunkLabel =
+          chunks.length == 1 ? '1 sample' : '${chunks.length} chunks';
       _showSnackBar(
-        'Saved ${_formatNumber(steps)} steps to Apple Health.',
+        'Saved ${_formatMetricValue(_selectedMetric, canonicalValue, includeUnit: true)} ($chunkLabel, $modeLabel) to Apple Health.',
         isError: false,
       );
       await _refreshData();
@@ -237,18 +334,21 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     }
   }
 
-  Future<void> _deleteEntry(StepEntry entry) async {
+  Future<void> _deleteEntry(HealthEntry entry) async {
     try {
-      final deleted = await widget.gateway.deleteEntry(entry.id);
+      final deleted = await widget.gateway.deleteEntries(
+        metric: entry.metric,
+        sampleIds: entry.sampleIds,
+      );
       if (!mounted) return;
       if (deleted) {
         _showSnackBar(
-          'Deleted ${_formatNumber(entry.steps)} steps.',
+          'Deleted ${_formatMetricValue(entry.metric, entry.value, includeUnit: true)}.',
           isError: false,
         );
         await _refreshData();
       } else {
-        _showSnackBar('Could not find that entry in Apple Health.',
+        _showSnackBar('Could not find those samples in Apple Health.',
             isError: true);
       }
     } on HealthKitException catch (error) {
@@ -269,7 +369,16 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     );
   }
 
-  String _formatNumber(int value) {
+  String _trimTrailingZeros(String formatted) {
+    if (!formatted.contains('.')) return formatted;
+    var trimmed = formatted.replaceAll(RegExp(r'0+$'), '');
+    if (trimmed.endsWith('.')) {
+      trimmed = trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  String _formatInteger(int value) {
     final text = value.toString();
     final buffer = StringBuffer();
     for (var i = 0; i < text.length; i++) {
@@ -280,6 +389,39 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
       }
     }
     return buffer.toString();
+  }
+
+  String _formatMetricValue(
+    HealthMetricType metric,
+    double canonicalValue, {
+    required bool includeUnit,
+  }) {
+    switch (metric) {
+      case HealthMetricType.steps:
+        final formatted = _formatInteger(canonicalValue.round());
+        return includeUnit ? '$formatted steps' : formatted;
+      case HealthMetricType.activeEnergy:
+        final rounded = (canonicalValue - canonicalValue.roundToDouble()).abs() < 0.05
+            ? _formatInteger(canonicalValue.round())
+            : canonicalValue.toStringAsFixed(1);
+        return includeUnit ? '$rounded kcal' : rounded;
+      case HealthMetricType.distance:
+        final display = canonicalValue / _distanceUnitFactor();
+        final formatted = display.toStringAsFixed(2);
+        return includeUnit ? '$formatted ${_distanceUnitLabel()}' : formatted;
+    }
+  }
+
+  String _formatGoalValue(HealthMetricType metric, double canonicalGoal) {
+    switch (metric) {
+      case HealthMetricType.steps:
+        return _formatInteger(canonicalGoal.round());
+      case HealthMetricType.activeEnergy:
+        return '${_formatInteger(canonicalGoal.round())} kcal';
+      case HealthMetricType.distance:
+        final display = canonicalGoal / _distanceUnitFactor();
+        return '${display.toStringAsFixed(1)} ${_distanceUnitLabel()}';
+    }
   }
 
   String _formatDate(DateTime date) {
@@ -298,10 +440,12 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
 
   @override
   Widget build(BuildContext context) {
-    final remaining = (widget.dailyGoal - _todaySteps).clamp(0, widget.dailyGoal);
+    final activeTotal = _todayTotals.valueFor(_selectedMetric);
+    final activeGoal = _dailyGoalCanonical(_selectedMetric);
+    final remaining = (activeGoal - activeTotal).clamp(0.0, activeGoal);
     final progress =
-        widget.dailyGoal > 0 ? (_todaySteps / widget.dailyGoal).clamp(0.0, 1.0) : 0.0;
-    final goalReached = _todaySteps >= widget.dailyGoal;
+        activeGoal > 0 ? (activeTotal / activeGoal).clamp(0.0, 1.0) : 0.0;
+    final goalReached = activeTotal >= activeGoal;
     final colorScheme = Theme.of(context).colorScheme;
 
     return Scaffold(
@@ -319,9 +463,13 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            _buildMetricSelector(),
+            const SizedBox(height: 12),
             _buildProgressCard(
               context,
               colorScheme: colorScheme,
+              activeTotal: activeTotal,
+              activeGoal: activeGoal,
               remaining: remaining,
               progress: progress,
               goalReached: goalReached,
@@ -340,14 +488,37 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     );
   }
 
+  Widget _buildMetricSelector() {
+    return SegmentedButton<HealthMetricType>(
+      segments: HealthMetricType.values
+          .map(
+            (metric) => ButtonSegment<HealthMetricType>(
+              value: metric,
+              label: Text(metric.shortLabel),
+              icon: Icon(_metricIcon(metric), size: 18),
+            ),
+          )
+          .toList(growable: false),
+      selected: {_selectedMetric},
+      onSelectionChanged: (selection) {
+        if (selection.isNotEmpty) {
+          _selectMetric(selection.first);
+        }
+      },
+    );
+  }
+
   Widget _buildProgressCard(
     BuildContext context, {
     required ColorScheme colorScheme,
-    required int remaining,
+    required double activeTotal,
+    required double activeGoal,
+    required double remaining,
     required double progress,
     required bool goalReached,
   }) {
     final textTheme = Theme.of(context).textTheme;
+    final overAmount = activeTotal - activeGoal;
 
     return Card(
       child: Padding(
@@ -358,7 +529,10 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text("Today's Steps", style: textTheme.titleMedium),
+                Text(
+                  "Today's ${_selectedMetric.label}",
+                  style: textTheme.titleMedium,
+                ),
                 if (goalReached)
                   Chip(
                     avatar: Icon(
@@ -371,7 +545,7 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
                   )
                 else
                   Text(
-                    'Goal: ${_formatNumber(widget.dailyGoal)}',
+                    'Goal: ${_formatGoalValue(_selectedMetric, activeGoal)}',
                     style: textTheme.bodyMedium?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                     ),
@@ -380,7 +554,11 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
             ),
             const SizedBox(height: 8),
             Text(
-              _formatNumber(_todaySteps),
+              _formatMetricValue(
+                _selectedMetric,
+                activeTotal,
+                includeUnit: _selectedMetric != HealthMetricType.steps,
+              ),
               style: textTheme.displaySmall?.copyWith(
                 fontWeight: FontWeight.bold,
               ),
@@ -400,8 +578,8 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
                 Expanded(
                   child: Text(
                     goalReached
-                        ? '${_formatNumber(_todaySteps - widget.dailyGoal)} steps over goal'
-                        : '${_formatNumber(remaining)} steps remaining',
+                        ? '${_formatMetricValue(_selectedMetric, overAmount, includeUnit: true)} over goal'
+                        : '${_formatMetricValue(_selectedMetric, remaining, includeUnit: true)} remaining',
                     style: textTheme.bodyMedium?.copyWith(
                       color: colorScheme.onSurfaceVariant,
                     ),
@@ -409,11 +587,66 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
                 ),
                 if (!goalReached)
                   FilledButton.tonalIcon(
-                    onPressed: _isSaving ? null : () => _setStepInput(remaining),
+                    onPressed:
+                        _isSaving ? null : () => _fillRemaining(remaining),
                     icon: const Icon(Icons.auto_fix_high, size: 18),
                     label: const Text('Fill Remaining'),
                   ),
               ],
+            ),
+            const SizedBox(height: 14),
+            const Divider(height: 1),
+            const SizedBox(height: 12),
+            Row(
+              children: HealthMetricType.values.map((metric) {
+                final selected = metric == _selectedMetric;
+                return Expanded(
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _selectMetric(metric),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 8,
+                        horizontal: 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? colorScheme.primaryContainer.withValues(alpha: 0.6)
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Column(
+                        children: [
+                          Text(
+                            metric.shortLabel,
+                            style: textTheme.labelSmall?.copyWith(
+                              color: selected
+                                  ? colorScheme.onPrimaryContainer
+                                  : colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _formatMetricValue(
+                              metric,
+                              _todayTotals.valueFor(metric),
+                              includeUnit: metric != HealthMetricType.steps,
+                            ),
+                            textAlign: TextAlign.center,
+                            style: textTheme.labelLarge?.copyWith(
+                              fontWeight:
+                                  selected ? FontWeight.bold : FontWeight.w500,
+                              color: selected
+                                  ? colorScheme.onPrimaryContainer
+                                  : colorScheme.onSurface,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(growable: false),
             ),
           ],
         ),
@@ -423,7 +656,7 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
 
   Widget _buildHealthBanner(BuildContext context, ColorScheme colorScheme) {
     final message = _statusMessage ??
-        'Connect Apple Health to read today\'s steps and log new entries.';
+        'Connect Apple Health to read today\'s totals and log test entries.';
     return Card(
       color: colorScheme.secondaryContainer,
       child: Padding(
@@ -461,6 +694,79 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
     final endTime = _buildEndDateTime();
     final startTime =
         endTime.subtract(Duration(minutes: _selectedDurationMinutes));
+    final parsedInput = double.tryParse(_amountController.text.trim());
+    final estimatedChunks = estimateChunkCount(
+      Duration(minutes: _selectedDurationMinutes),
+      metric: _selectedMetric,
+      totalValue:
+          parsedInput != null && parsedInput > 0 ? _toCanonicalValue(parsedInput) : null,
+    );
+
+    final String fieldLabel;
+    final String fieldHint;
+    final List<TextInputFormatter> formatters;
+    final TextInputType keyboardType;
+    final List<Widget> quickFillChips;
+
+    switch (_selectedMetric) {
+      case HealthMetricType.steps:
+        fieldLabel = 'Step count';
+        fieldHint = 'e.g. 5000';
+        formatters = [FilteringTextInputFormatter.digitsOnly];
+        keyboardType = TextInputType.number;
+        quickFillChips = _quickStepOptions
+            .map(
+              (amount) => ActionChip(
+                label: Text(_formatInteger(amount)),
+                onPressed: _isSaving
+                    ? null
+                    : () => _setAmountText(amount.toString()),
+              ),
+            )
+            .toList(growable: false);
+        break;
+      case HealthMetricType.activeEnergy:
+        fieldLabel = 'Active calories (kcal)';
+        fieldHint = 'e.g. 250';
+        formatters = [
+          FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,1}$')),
+        ];
+        keyboardType = const TextInputType.numberWithOptions(decimal: true);
+        quickFillChips = _quickCalorieOptions
+            .map(
+              (amount) => ActionChip(
+                label: Text('${amount.round()} kcal'),
+                onPressed: _isSaving
+                    ? null
+                    : () => _setAmountText(amount.round().toString()),
+              ),
+            )
+            .toList(growable: false);
+        break;
+      case HealthMetricType.distance:
+        final unit = _distanceUnitLabel();
+        fieldLabel = 'Distance ($unit)';
+        fieldHint = _useKilometers ? 'e.g. 2.5' : 'e.g. 1.5';
+        formatters = [
+          FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d{0,2}$')),
+        ];
+        keyboardType = const TextInputType.numberWithOptions(decimal: true);
+        final options =
+            _useKilometers ? _quickKilometerOptions : _quickMileOptions;
+        quickFillChips = options
+            .map(
+              (amount) => ActionChip(
+                label: Text('${_trimTrailingZeros(amount.toStringAsFixed(1))} $unit'),
+                onPressed: _isSaving
+                    ? null
+                    : () => _setAmountText(
+                          _trimTrailingZeros(amount.toStringAsFixed(2)),
+                        ),
+              ),
+            )
+            .toList(growable: false);
+        break;
+    }
 
     return Card(
       child: Padding(
@@ -470,43 +776,56 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('Add Manual Steps', style: textTheme.titleMedium),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('Add Activity Data', style: textTheme.titleMedium),
+                  if (_selectedMetric == HealthMetricType.distance)
+                    Wrap(
+                      spacing: 6,
+                      children: [
+                        ChoiceChip(
+                          label: const Text('mi'),
+                          selected: !_useKilometers,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: _isSaving
+                              ? null
+                              : (selected) {
+                                  if (selected) _setDistanceUnit(false);
+                                },
+                        ),
+                        ChoiceChip(
+                          label: const Text('km'),
+                          selected: _useKilometers,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: _isSaving
+                              ? null
+                              : (selected) {
+                                  if (selected) _setDistanceUnit(true);
+                                },
+                        ),
+                      ],
+                    ),
+                ],
+              ),
               const SizedBox(height: 12),
               TextFormField(
-                controller: _stepsController,
-                keyboardType: TextInputType.number,
-                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                decoration: const InputDecoration(
-                  labelText: 'Step count',
-                  hintText: 'e.g. 5000',
-                  prefixIcon: Icon(Icons.directions_walk),
-                  border: OutlineInputBorder(),
+                controller: _amountController,
+                keyboardType: keyboardType,
+                inputFormatters: formatters,
+                decoration: InputDecoration(
+                  labelText: fieldLabel,
+                  hintText: fieldHint,
+                  prefixIcon: Icon(_metricIcon(_selectedMetric)),
+                  border: const OutlineInputBorder(),
                 ),
-                validator: (value) {
-                  final trimmed = value?.trim() ?? '';
-                  if (trimmed.isEmpty) {
-                    return 'Enter a step count.';
-                  }
-                  final parsed = int.tryParse(trimmed);
-                  if (parsed == null || parsed <= 0) {
-                    return 'Enter a number greater than 0.';
-                  }
-                  if (parsed > 100000) {
-                    return 'Enter 100,000 steps or fewer per entry.';
-                  }
-                  return null;
-                },
+                validator: _validateAmount,
               ),
               const SizedBox(height: 12),
               Wrap(
                 spacing: 8,
                 runSpacing: 8,
-                children: _quickStepOptions.map((amount) {
-                  return ActionChip(
-                    label: Text(_formatNumber(amount)),
-                    onPressed: _isSaving ? null : () => _setStepInput(amount),
-                  );
-                }).toList(growable: false),
+                children: quickFillChips,
               ),
               const SizedBox(height: 16),
               Row(
@@ -563,11 +882,40 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
                   color: colorScheme.onSurfaceVariant,
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
+              const Divider(height: 1),
+              const SizedBox(height: 4),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Split into realistic intervals'),
+                subtitle: Text(
+                  _splitIntoChunks
+                      ? 'Writes ~$estimatedChunks varied sensor intervals across the window'
+                      : 'Writes a single sample spanning the full window',
+                ),
+                value: _splitIntoChunks,
+                onChanged: _isSaving
+                    ? null
+                    : (value) => setState(() => _splitIntoChunks = value),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Flag as user-entered'),
+                subtitle: Text(
+                  _flagAsUserEntered
+                      ? 'On: sets HKMetadataKeyWasUserEntered = true (filter testing)'
+                      : 'Off: omits WasUserEntered & attaches local HKDevice',
+                ),
+                value: _flagAsUserEntered,
+                onChanged: _isSaving
+                    ? null
+                    : (value) => setState(() => _flagAsUserEntered = value),
+              ),
+              const SizedBox(height: 12),
               SizedBox(
                 width: double.infinity,
                 child: FilledButton.icon(
-                  onPressed: (_isSaving || !_isAvailable) ? null : _saveSteps,
+                  onPressed: (_isSaving || !_isAvailable) ? null : _saveEntry,
                   icon: _isSaving
                       ? const SizedBox(
                           width: 18,
@@ -585,6 +933,50 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
         ),
       ),
     );
+  }
+
+  String? _validateAmount(String? value) {
+    final trimmed = value?.trim() ?? '';
+    switch (_selectedMetric) {
+      case HealthMetricType.steps:
+        if (trimmed.isEmpty) {
+          return 'Enter a step count.';
+        }
+        final parsed = int.tryParse(trimmed);
+        if (parsed == null || parsed <= 0) {
+          return 'Enter a number greater than 0.';
+        }
+        if (parsed > 100000) {
+          return 'Enter 100,000 steps or fewer per entry.';
+        }
+        return null;
+      case HealthMetricType.activeEnergy:
+        if (trimmed.isEmpty) {
+          return 'Enter active calories.';
+        }
+        final parsed = double.tryParse(trimmed);
+        if (parsed == null || parsed <= 0) {
+          return 'Enter a number greater than 0.';
+        }
+        if (parsed > 10000) {
+          return 'Enter 10,000 kcal or fewer per entry.';
+        }
+        return null;
+      case HealthMetricType.distance:
+        final unit = _distanceUnitLabel();
+        final maxDistance = _useKilometers ? 160.0 : 100.0;
+        if (trimmed.isEmpty) {
+          return 'Enter a distance.';
+        }
+        final parsed = double.tryParse(trimmed);
+        if (parsed == null || parsed <= 0) {
+          return 'Enter a number greater than 0.';
+        }
+        if (parsed > maxDistance) {
+          return 'Enter ${maxDistance.round()} $unit or less per entry.';
+        }
+        return null;
+    }
   }
 
   Widget _buildRecentEntriesCard(
@@ -613,18 +1005,45 @@ class _StepLoggerHomeState extends State<StepLoggerHome> {
               )
             else
               ..._recentEntries.map((entry) {
+                final originLabel = entry.wasUserEntered
+                    ? 'Manual'
+                    : (entry.hasDevice ? 'Device' : 'Clean');
+                final chunkLabel = entry.chunkCount == 1
+                    ? '1 sample'
+                    : '${entry.chunkCount} chunks';
                 return ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: CircleAvatar(
                     backgroundColor: colorScheme.primaryContainer,
                     child: Icon(
-                      Icons.directions_walk,
+                      _metricIcon(entry.metric),
                       color: colorScheme.onPrimaryContainer,
                     ),
                   ),
-                  title: Text('${_formatNumber(entry.steps)} steps'),
-                  subtitle: Text(
-                    '${_formatDate(entry.endTime)} · ${_formatTime(entry.startTime)} – ${_formatTime(entry.endTime)}',
+                  title: Text(
+                    _formatMetricValue(
+                      entry.metric,
+                      entry.value,
+                      includeUnit: true,
+                    ),
+                  ),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${_formatDate(entry.endTime)} · ${_formatTime(entry.startTime)} – ${_formatTime(entry.endTime)}',
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '$originLabel · $chunkLabel',
+                        style: textTheme.labelSmall?.copyWith(
+                          color: entry.wasUserEntered
+                              ? colorScheme.error
+                              : colorScheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
                   ),
                   trailing: IconButton(
                     tooltip: 'Delete entry',
