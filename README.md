@@ -29,9 +29,24 @@ You can compile `StepLogger.ipa` on GitHub's `macos-latest` runner via [`.github
    cd /home/nelsonserver/projects/step_logger
    git push -u origin main
    ```
-2. Open your repository's **Actions** tab, select the **Build iOS IPA** workflow run, and download the **`StepLogger-ipa`** artifact containing `StepLogger.ipa`.
-3. Sideload `StepLogger.ipa` onto your iPhone using Sideloadly, AltStore, or SideStore.
-   - **HealthKit entitlement caveat:** Free Apple IDs in some sideloaders may strip or reject the `com.apple.developer.healthkit` entitlement, which prevents HealthKit access from working. A paid Apple Developer account (or building/signing locally with Xcode) preserves the HealthKit capability.
+2. Open your repository's **Actions** tab, select the **Build iOS IPA** workflow run, and download the **`StepLogger-ipa`** artifact.
+
+### Ad-Hoc Signed Builds (Paid Apple Developer Account)
+
+When these 4 GitHub Actions secrets are configured at **Settings > Secrets and variables > Actions**, the workflow automatically builds a signed **Ad-Hoc** `StepLogger.ipa` with full `com.apple.developer.healthkit` entitlements plus `ota/manifest.plist` and `ota/index.html`:
+
+- `APPLE_CERTIFICATE_BASE64` — base64-encoded Apple Distribution `.p12`
+- `APPLE_CERTIFICATE_PASSWORD` — password for the `.p12`
+- `APPLE_PROVISIONING_PROFILE_BASE64` — base64-encoded Ad-Hoc `.mobileprovision`
+- `APPLE_TEAM_ID` — 10-character Apple Developer Team ID
+
+Optionally set a repository **variable** named `OTA_BASE_URL` (e.g. `https://example.com/steps`) so `ota/manifest.plist` and `ota/index.html` are pre-filled with your HTTPS host.
+
+**Installing the signed Ad-Hoc IPA:**
+- **Direct in Safari (OTA):** Upload `StepLogger.ipa`, `manifest.plist`, and `index.html` to any HTTPS URL and open `index.html` in Safari on a registered iPhone or iPad.
+- **From Linux over USB:** Install `pymobiledevice3` and run `pymobiledevice3 apps install StepLogger.ipa`.
+
+If those 4 secrets are not set, the workflow falls back to building an unsigned `StepLogger.ipa` for manual sideloading (Sideloadly, AltStore, or SideStore). Note that free Apple IDs in some sideloaders may strip or reject the `com.apple.developer.healthkit` entitlement.
 
 ## Running on iPhone (macOS + Xcode required)
 

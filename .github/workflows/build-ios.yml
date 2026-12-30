@@ -27,10 +27,243 @@ jobs:
           flutter analyze
           flutter test
 
+      - name: Check signing secrets
+        id: signing
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_BASE64" ] && \
+             [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && \
+             [ -n "$APPLE_PROVISIONING_PROFILE_BASE64" ] && \
+             [ -n "$APPLE_TEAM_ID" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "All Apple signing secrets found; building signed Ad-Hoc IPA."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets incomplete; falling back to unsigned IPA build."
+          fi
+
+      - name: Import certificate and provisioning profile
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
+          P12_PATH="$RUNNER_TEMP/certificate.p12"
+          PP_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          PP_PLIST="$RUNNER_TEMP/profile.plist"
+
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
+          printf '%s' "$APPLE_PROVISIONING_PROFILE_BASE64" | tr -d '[:space:]' | base64 --decode > "$PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$P12_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH"
+
+          security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          SIGN_IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/1\)/ {print $2; exit}')"
+          if [ -z "$SIGN_IDENTITY" ]; then
+            echo "::error::No valid code signing identity found in imported .p12 certificate."
+            exit 1
+          fi
+
+          security cms -D -i "$PP_PATH" > "$PP_PLIST"
+          PP_UUID="$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$PP_PLIST")"
+          PP_NAME="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$PP_PLIST")"
+          APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PP_PLIST")"
+          BUNDLE_ID="${APP_ID#${APPLE_TEAM_ID}.}"
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
+          cp "$PP_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PP_UUID.mobileprovision"
+          cp "$PP_PATH" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$PP_UUID.mobileprovision"
+
+          {
+            echo "SIGN_IDENTITY=$SIGN_IDENTITY"
+            echo "PP_NAME=$PP_NAME"
+            echo "BUNDLE_ID=$BUNDLE_ID"
+            echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+          } >> "$GITHUB_ENV"
+
+          echo "Imported profile '$PP_NAME' ($PP_UUID) for bundle ID '$BUNDLE_ID'."
+
+      - name: Build and export signed Ad-Hoc IPA
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          OTA_BASE_URL: ${{ vars.OTA_BASE_URL }}
+        run: |
+          set -euo pipefail
+
+          flutter build ios --release --config-only --no-codesign
+
+          EXPORT_OPTIONS="$RUNNER_TEMP/ExportOptions.plist"
+          cat > "$EXPORT_OPTIONS" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>ad-hoc</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>${SIGN_IDENTITY}</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${BUNDLE_ID}</key>
+              <string>${PP_NAME}</string>
+            </dict>
+            <key>compileBitcode</key>
+            <false/>
+            <key>stripSwiftSymbols</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/ios/archive/Runner.xcarchive \
+            archive \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            PROVISIONING_PROFILE_SPECIFIER="$PP_NAME" \
+            CODE_SIGN_IDENTITY="$SIGN_IDENTITY" \
+            "CODE_SIGN_IDENTITY[sdk=iphoneos*]=$SIGN_IDENTITY" \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
+
+          xcodebuild -exportArchive \
+            -archivePath build/ios/archive/Runner.xcarchive \
+            -exportOptionsPlist "$EXPORT_OPTIONS" \
+            -exportPath build/ios/ipa
+
+          IPA_FILE="$(find build/ios/ipa -maxdepth 1 -name '*.ipa' | head -n 1)"
+          if [ -z "$IPA_FILE" ]; then
+            echo "::error::xcodebuild did not produce an .ipa file."
+            exit 1
+          fi
+          cp "$IPA_FILE" build/StepLogger.ipa
+
+          BASE_URL="${OTA_BASE_URL:-https://YOUR_HTTPS_HOST/steps}"
+          BASE_URL="${BASE_URL%/}"
+          APP_VERSION="$(awk '/^version:/ {split($2, a, "+"); print a[1]; exit}' pubspec.yaml)"
+          APP_VERSION="${APP_VERSION:-1.0.0}"
+
+          mkdir -p build/ota
+          cat > build/ota/manifest.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>items</key>
+            <array>
+              <dict>
+                <key>assets</key>
+                <array>
+                  <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>${BASE_URL}/StepLogger.ipa</string>
+                  </dict>
+                </array>
+                <key>metadata</key>
+                <dict>
+                  <key>bundle-identifier</key>
+                  <string>${BUNDLE_ID}</string>
+                  <key>bundle-version</key>
+                  <string>${APP_VERSION}</string>
+                  <key>kind</key>
+                  <string>software</string>
+                  <key>title</key>
+                  <string>Step Logger</string>
+                </dict>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat > build/ota/index.html <<EOF
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>Install Step Logger</title>
+            <style>
+              body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; background: #111318; color: #f5f7fa; }
+              .card { background: #1c1f26; padding: 32px 24px; border-radius: 16px; max-width: 360px; width: calc(100% - 32px); text-align: center; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }
+              h1 { margin: 0 0 8px; font-size: 24px; }
+              p { margin: 0 0 24px; color: #aab2bf; font-size: 15px; line-height: 1.4; }
+              a.btn { display: inline-block; padding: 14px 24px; border-radius: 12px; background: #ff3b5c; color: #fff; text-decoration: none; font-weight: 600; font-size: 16px; }
+              .meta { margin-top: 20px; font-size: 12px; color: #7f8794; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>Step Logger</h1>
+              <p>Tap below in Safari on your registered iPhone or iPad to install directly over the air.</p>
+              <a class="btn" href="itms-services://?action=download-manifest&amp;url=${BASE_URL}/manifest.plist">Install Step Logger</a>
+              <div class="meta">Version ${APP_VERSION} &middot; ${BUNDLE_ID}</div>
+            </div>
+          </body>
+          </html>
+          EOF
+
+          CHECK_DIR="$RUNNER_TEMP/ipa_check"
+          rm -rf "$CHECK_DIR"
+          mkdir -p "$CHECK_DIR"
+          unzip -q build/StepLogger.ipa -d "$CHECK_DIR"
+          echo "=== Signed App Entitlements ==="
+          codesign -d --entitlements :- "$CHECK_DIR/Payload/Runner.app"
+
+      - name: Clean up signing keychain
+        if: always() && steps.signing.outputs.signed == 'true'
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" || true
+          fi
+          rm -f "$RUNNER_TEMP/certificate.p12" \
+                "$RUNNER_TEMP/profile.mobileprovision" \
+                "$RUNNER_TEMP/profile.plist" \
+                "$RUNNER_TEMP/ExportOptions.plist"
+          rm -rf "$RUNNER_TEMP/ipa_check"
+
       - name: Build unsigned iOS app
+        if: steps.signing.outputs.signed != 'true'
         run: flutter build ios --release --no-codesign
 
       - name: Embed HealthKit entitlements (ad-hoc sign) and package IPA
+        if: steps.signing.outputs.signed != 'true'
         run: |
           codesign --force --sign - \
             --entitlements ios/Runner/Runner.entitlements \
@@ -41,7 +274,18 @@ jobs:
           cd build/ipa
           zip -r ../StepLogger.ipa Payload
 
-      - name: Upload IPA artifact
+      - name: Upload signed IPA and OTA files
+        if: steps.signing.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: StepLogger-ipa
+          path: |
+            build/StepLogger.ipa
+            build/ota/
+          retention-days: 30
+
+      - name: Upload unsigned IPA artifact
+        if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: StepLogger-ipa
