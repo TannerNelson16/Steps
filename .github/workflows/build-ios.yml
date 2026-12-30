@@ -34,16 +34,29 @@ jobs:
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_PROVISIONING_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
         run: |
           if [ -n "$APPLE_CERTIFICATE_BASE64" ] && \
              [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && \
              [ -n "$APPLE_PROVISIONING_PROFILE_BASE64" ] && \
              [ -n "$APPLE_TEAM_ID" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "All Apple signing secrets found; building signed Ad-Hoc IPA."
+            echo "All Apple signing secrets found; building signed IPA."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             echo "Signing secrets incomplete; falling back to unsigned IPA build."
+          fi
+
+          if [ -n "$APP_STORE_CONNECT_API_KEY_ID" ] && \
+             [ -n "$APP_STORE_CONNECT_API_ISSUER_ID" ] && \
+             [ -n "$APP_STORE_CONNECT_API_KEY_BASE64" ]; then
+            echo "testflight=true" >> "$GITHUB_OUTPUT"
+            echo "App Store Connect API secrets found; TestFlight upload enabled."
+          else
+            echo "testflight=false" >> "$GITHUB_OUTPUT"
+            echo "App Store Connect API secrets not set; skipping TestFlight upload."
           fi
 
       - name: Import certificate and provisioning profile
@@ -95,6 +108,12 @@ jobs:
           APP_ID="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$PP_PLIST")"
           BUNDLE_ID="${APP_ID#${APPLE_TEAM_ID}.}"
 
+          if /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "$PP_PLIST" >/dev/null 2>&1; then
+            EXPORT_METHOD="ad-hoc"
+          else
+            EXPORT_METHOD="app-store-connect"
+          fi
+
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           mkdir -p "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
           cp "$PP_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/$PP_UUID.mobileprovision"
@@ -104,20 +123,22 @@ jobs:
             echo "SIGN_IDENTITY=$SIGN_IDENTITY"
             echo "PP_NAME=$PP_NAME"
             echo "BUNDLE_ID=$BUNDLE_ID"
+            echo "EXPORT_METHOD=$EXPORT_METHOD"
             echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
           } >> "$GITHUB_ENV"
 
-          echo "Imported profile '$PP_NAME' ($PP_UUID) for bundle ID '$BUNDLE_ID'."
+          echo "Imported profile '$PP_NAME' ($PP_UUID) for bundle ID '$BUNDLE_ID' (export method: $EXPORT_METHOD)."
 
-      - name: Build and export signed Ad-Hoc IPA
+      - name: Build and export signed IPA
         if: steps.signing.outputs.signed == 'true'
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           OTA_BASE_URL: ${{ vars.OTA_BASE_URL }}
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
 
-          flutter build ios --release --config-only --no-codesign
+          flutter build ios --release --config-only --no-codesign --build-number="$BUILD_NUMBER"
 
           EXPORT_OPTIONS="$RUNNER_TEMP/ExportOptions.plist"
           cat > "$EXPORT_OPTIONS" <<EOF
@@ -126,7 +147,7 @@ jobs:
           <plist version="1.0">
           <dict>
             <key>method</key>
-            <string>ad-hoc</string>
+            <string>${EXPORT_METHOD}</string>
             <key>signingStyle</key>
             <string>manual</string>
             <key>signingCertificate</key>
@@ -172,13 +193,14 @@ jobs:
           fi
           cp "$IPA_FILE" build/StepLogger.ipa
 
-          BASE_URL="${OTA_BASE_URL:-https://YOUR_HTTPS_HOST/steps}"
-          BASE_URL="${BASE_URL%/}"
-          APP_VERSION="$(awk '/^version:/ {split($2, a, "+"); print a[1]; exit}' pubspec.yaml)"
-          APP_VERSION="${APP_VERSION:-1.0.0}"
+          if [ "$EXPORT_METHOD" = "ad-hoc" ]; then
+            BASE_URL="${OTA_BASE_URL:-https://YOUR_HTTPS_HOST/steps}"
+            BASE_URL="${BASE_URL%/}"
+            APP_VERSION="$(awk '/^version:/ {split($2, a, "+"); print a[1]; exit}' pubspec.yaml)"
+            APP_VERSION="${APP_VERSION:-1.0.0}"
 
-          mkdir -p build/ota
-          cat > build/ota/manifest.plist <<EOF
+            mkdir -p build/ota
+            cat > build/ota/manifest.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -212,7 +234,7 @@ jobs:
           </plist>
           EOF
 
-          cat > build/ota/index.html <<EOF
+            cat > build/ota/index.html <<EOF
           <!DOCTYPE html>
           <html lang="en">
           <head>
@@ -233,11 +255,12 @@ jobs:
               <h1>Step Logger</h1>
               <p>Tap below in Safari on your registered iPhone or iPad to install directly over the air.</p>
               <a class="btn" href="itms-services://?action=download-manifest&amp;url=${BASE_URL}/manifest.plist">Install Step Logger</a>
-              <div class="meta">Version ${APP_VERSION} &middot; ${BUNDLE_ID}</div>
+              <div class="meta">Version ${APP_VERSION} &middot; Build ${BUILD_NUMBER} &middot; ${BUNDLE_ID}</div>
             </div>
           </body>
           </html>
           EOF
+          fi
 
           CHECK_DIR="$RUNNER_TEMP/ipa_check"
           rm -rf "$CHECK_DIR"
@@ -245,6 +268,32 @@ jobs:
           unzip -q build/StepLogger.ipa -d "$CHECK_DIR"
           echo "=== Signed App Entitlements ==="
           codesign -d --entitlements :- "$CHECK_DIR/Payload/Runner.app"
+
+      - name: Upload to TestFlight
+        if: steps.signing.outputs.signed == 'true' && steps.signing.outputs.testflight == 'true'
+        env:
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+          APP_STORE_CONNECT_API_KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EXPORT_METHOD" != "app-store-connect" ]; then
+            echo "::error::TestFlight upload requires an App Store Connect provisioning profile, but the imported profile is '$EXPORT_METHOD'."
+            exit 1
+          fi
+
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$KEY_DIR/AuthKey_${APP_STORE_CONNECT_API_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+
+          xcrun altool --upload-app \
+            -f build/StepLogger.ipa \
+            -t ios \
+            --apiKey "$APP_STORE_CONNECT_API_KEY_ID" \
+            --apiIssuer "$APP_STORE_CONNECT_API_ISSUER_ID"
 
       - name: Clean up signing keychain
         if: always() && steps.signing.outputs.signed == 'true'
@@ -255,7 +304,8 @@ jobs:
           rm -f "$RUNNER_TEMP/certificate.p12" \
                 "$RUNNER_TEMP/profile.mobileprovision" \
                 "$RUNNER_TEMP/profile.plist" \
-                "$RUNNER_TEMP/ExportOptions.plist"
+                "$RUNNER_TEMP/ExportOptions.plist" \
+                "$HOME/.appstoreconnect/private_keys/AuthKey_"*.p8
           rm -rf "$RUNNER_TEMP/ipa_check"
 
       - name: Build unsigned iOS app
@@ -274,14 +324,22 @@ jobs:
           cd build/ipa
           zip -r ../StepLogger.ipa Payload
 
-      - name: Upload signed IPA and OTA files
-        if: steps.signing.outputs.signed == 'true'
+      - name: Upload signed Ad-Hoc IPA and OTA files
+        if: steps.signing.outputs.signed == 'true' && env.EXPORT_METHOD == 'ad-hoc'
         uses: actions/upload-artifact@v4
         with:
           name: StepLogger-ipa
           path: |
             build/StepLogger.ipa
             build/ota/
+          retention-days: 30
+
+      - name: Upload signed App Store IPA artifact
+        if: steps.signing.outputs.signed == 'true' && env.EXPORT_METHOD != 'ad-hoc'
+        uses: actions/upload-artifact@v4
+        with:
+          name: StepLogger-ipa
+          path: build/StepLogger.ipa
           retention-days: 30
 
       - name: Upload unsigned IPA artifact

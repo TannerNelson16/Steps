@@ -31,9 +31,19 @@ You can compile `StepLogger.ipa` on GitHub's `macos-latest` runner via [`.github
    ```
 2. Open your repository's **Actions** tab, select the **Build iOS IPA** workflow run, and download the **`StepLogger-ipa`** artifact.
 
-### Ad-Hoc Signed Builds (Paid Apple Developer Account)
+### TestFlight Auto-Upload (Paid Apple Developer Account)
 
-When these 4 GitHub Actions secrets are configured at **Settings > Secrets and variables > Actions**, the workflow automatically builds a signed **Ad-Hoc** `StepLogger.ipa` with full `com.apple.developer.healthkit` entitlements plus `ota/manifest.plist` and `ota/index.html`:
+Using an **App Store Connect** provisioning profile with the 4 signing secrets below plus these 3 App Store Connect API secrets automatically uploads each build (with auto-incremented `CFBundleVersion` from `github.run_number`) directly to **TestFlight**:
+
+- `APP_STORE_CONNECT_API_KEY_ID` — Key ID from your `.p8` key (`AuthKey_<ID>.p8`)
+- `APP_STORE_CONNECT_API_ISSUER_ID` — Issuer ID from **Users and Access → Integrations → App Store Connect API**
+- `APP_STORE_CONNECT_API_KEY_BASE64` — base64-encoded `AuthKey_<ID>.p8`
+
+Use **Internal Testing** in App Store Connect (no Beta App Review required) and invite testers under **Users and Access → People** so they can install directly in the TestFlight app with full HealthKit support.
+
+### Ad-Hoc Signed Builds (Safari OTA / USB)
+
+When these 4 GitHub Actions secrets are configured at **Settings > Secrets and variables > Actions** with an **Ad-Hoc** provisioning profile, the workflow automatically builds a signed `StepLogger.ipa` with full `com.apple.developer.healthkit` entitlements plus `ota/manifest.plist` and `ota/index.html`:
 
 - `APPLE_CERTIFICATE_BASE64` — base64-encoded Apple Distribution `.p12`
 - `APPLE_CERTIFICATE_PASSWORD` — password for the `.p12`

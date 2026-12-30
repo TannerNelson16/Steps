@@ -26,6 +26,8 @@
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSHealthShareUsageDescription</key>
 	<string>Step Logger reads your daily steps, active energy burned, and walking/running distance from Apple Health so you can track totals while testing.</string>
 	<key>NSHealthUpdateUsageDescription</key>
